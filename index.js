@@ -1730,6 +1730,7 @@ app.get('/api/auditoria', verificarToken, requireRoles('propietario'), ah(async 
 
 
 // ── Salud del servicio ───────────────────────────────────────
+require('./routes/preventiva')({ app, pool, verificarToken, requireRoles, audit, notificar, ah });
 app.get('/', (req, res) => res.json({ ok: true, servicio: 'Vetcore API' }));
 
 
