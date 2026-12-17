@@ -1729,11 +1729,10 @@ app.get('/api/auditoria', verificarToken, requireRoles('propietario'), ah(async 
 }));
 
 
-// ── Salud del servicio ───────────────────────────────────────
 require('./routes/preventiva')({ app, pool, verificarToken, requireRoles, audit, notificar, ah });
+
+// ── Salud del servicio ───────────────────────────────────────
 app.get('/', (req, res) => res.json({ ok: true, servicio: 'Vetcore API' }));
-
-
 
 const PORT = process.env.PORT || 4000;
 app.listen(PORT, () => console.log(`🐾 Vetcore API corriendo en el puerto ${PORT}`));
