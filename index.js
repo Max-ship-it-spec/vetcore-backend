@@ -33,7 +33,7 @@ const app = express();
 const JWT_SECRET = process.env.JWT_SECRET || 'cambia-esta-clave';
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 // ── Helpers ──────────────────────────────────────────────────
 // Envuelve los handlers async: si algo falla responde 500 en vez de dejar la petición colgada
@@ -813,23 +813,41 @@ app.post('/api/historias', verificarToken, requireRoles('propietario', 'veterina
   res.json({ ok: true, id: result.insertId });
 }));
 
+const HX_TXT = ['motivo', 'anamnesis', 'diagnostico', 'tratamiento', 'medicamentos', 'recomendaciones', 'fc', 'fr'];
+
 app.put('/api/historias/:id', verificarToken, requireRoles('propietario', 'veterinario'), ah(async (req, res) => {
   const { fecha, motivo, anamnesis, peso, temperatura, fc, fr, diagnostico, tratamiento, medicamentos, recomendaciones, proximo_control, datos_json } = req.body || {};
   if (!fecha) return res.status(400).json({ ok: false, error: 'La fecha es obligatoria' });
+  const [[old]] = await pool.query('SELECT * FROM historias WHERE id=? AND empresa_id=?', [req.params.id, req.user.empresa_id]);
+  if (!old) return res.status(404).json({ ok: false, error: 'Consulta no encontrada' });
+  if (old.estado === 'anulada') return res.status(400).json({ ok: false, error: 'Una consulta anulada no se puede editar' });
+  const nuevo = { motivo, anamnesis, diagnostico, tratamiento, medicamentos, recomendaciones, fc, fr };
+  const antes = {}, despues = {};
+  for (const k of HX_TXT) if (String(old[k] ?? '') !== String(nuevo[k] ?? '')) { antes[k] = old[k]; despues[k] = nuevo[k] || ''; }
   await pool.query(
     `UPDATE historias SET fecha=?, motivo=?, anamnesis=?, peso=?, temperatura=?, fc=?, fr=?, diagnostico=?, tratamiento=?, medicamentos=?, recomendaciones=?, proximo_control=?, datos_json=?
      WHERE id=? AND empresa_id=?`,
     [fecha, motivo || '', anamnesis || '', peso || null, temperatura || null, fc || '', fr || '', diagnostico || '',
-     tratamiento || '', medicamentos || '', recomendaciones || '', proximo_control || null, datos_json || null,
-     req.params.id, req.user.empresa_id]
-  );
+     tratamiento || '', medicamentos || '', recomendaciones || '', proximo_control || null, datos_json || null, req.params.id, req.user.empresa_id]);
+  if (Object.keys(despues).length) await audit(pool, req, 'editar', 'historia', req.params.id, { antes, despues });
   res.json({ ok: true });
 }));
 
-app.delete('/api/historias/:id', verificarToken, requireRoles('propietario', 'veterinario'), ah(async (req, res) => {
-  await pool.query('DELETE FROM historias WHERE id=? AND empresa_id=?', [req.params.id, req.user.empresa_id]);
+// Las historias clínicas no se borran: se anulan con motivo (queda quién, cuándo y por qué)
+app.put('/api/historias/:id/anular', verificarToken, requireRoles('propietario', 'veterinario'), ah(async (req, res) => {
+  const motivo = String((req.body || {}).motivo || '').trim();
+  if (motivo.length < 3) return res.status(400).json({ ok: false, error: 'El motivo de la anulación es obligatorio' });
+  const [[h]] = await pool.query('SELECT id, estado, paciente_id FROM historias WHERE id=? AND empresa_id=?', [req.params.id, req.user.empresa_id]);
+  if (!h) return res.status(404).json({ ok: false, error: 'Consulta no encontrada' });
+  if (h.estado === 'anulada') return res.status(400).json({ ok: false, error: 'La consulta ya está anulada' });
+  await pool.query(`UPDATE historias SET estado='anulada', anulada_por=?, anulada_at=NOW(), motivo_anulacion=? WHERE id=? AND empresa_id=?`,
+    [req.user.id, motivo.slice(0, 255), req.params.id, req.user.empresa_id]);
+  await audit(pool, req, 'anular', 'historia', h.id, { motivo, paciente_id: h.paciente_id });
   res.json({ ok: true });
 }));
+
+app.delete('/api/historias/:id', verificarToken, requireEmpresa, (req, res) =>
+  res.status(405).json({ ok: false, error: 'Las consultas no se eliminan: usa "Anular"' }));
 
 // ══════════════════════════════════════════════════════════════
 // INVENTARIO — propietario y recepción crean/editan; veterinario consulta; borrar: propietario
@@ -1328,7 +1346,7 @@ app.get('/api/reportes', verificarToken, requireEmpresa, ah(async (req, res) => 
 
   if (!limitado) {
     const [[{ consultas }]] = await pool.query(
-      `SELECT COUNT(*) AS consultas FROM historias WHERE empresa_id=? AND fecha BETWEEN ? AND ?`, [eid, desde, hasta]
+      `SELECT COUNT(*) AS consultas FROM historias WHERE empresa_id=? AND estado='activa' AND fecha BETWEEN ? AND ?`, [eid, desde, hasta]
     );
     const [porVeterinario] = await pool.query(
       `SELECT v.nombre AS veterinario, COUNT(*) AS total
@@ -1730,6 +1748,8 @@ app.get('/api/auditoria', verificarToken, requireRoles('propietario'), ah(async 
 
 
 require('./routes/preventiva')({ app, pool, verificarToken, requireRoles, audit, notificar, ah });
+require('./routes/laboratorio')({ app, pool, verificarToken, requireRoles, audit, notificar, ah });
+require('./routes/consentimientos')({ app, pool, verificarToken, requireRoles, audit, ah });
 
 // ── Salud del servicio ───────────────────────────────────────
 app.get('/', (req, res) => res.json({ ok: true, servicio: 'Vetcore API' }));
