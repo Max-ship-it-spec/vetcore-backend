@@ -60,6 +60,7 @@ module.exports = function ({ app, pool, verificarToken, requireRoles, audit, not
   }
 
   const SEL_PG = `SELECT pg.id, pg.paciente_id, pg.tipo, pg.descripcion, pg.etapa, pg.protocolo_id, pg.intervalo_dias,
+      (SELECT ap.lote FROM prev_aplicaciones ap WHERE ap.id=pg.origen_aplicacion_id) AS lote,
       DATE_FORMAT(pg.fecha_sugerida,'%Y-%m-%d') AS fecha_sugerida,
       DATE_FORMAT(pg.fecha_confirmada,'%Y-%m-%d') AS fecha_confirmada,
       pg.estado, pg.aplicacion_id, pg.motivo_cancelacion, uc.nombre AS confirmado_por_nombre,
@@ -174,7 +175,7 @@ module.exports = function ({ app, pool, verificarToken, requireRoles, audit, not
       : aplicaciones;
     res.json({
       ok: true, hoy, dias_alerta: dias, paciente: pac, aplicaciones: lista, reprogramaciones: hist,
-      programaciones: pgs.map(p => ({ ...p, estado_calc: estadoCalc(p, hoy, maxA) })),
+      programaciones: pgs.map(p => ({ ...p, lote: req.user.rol === 'recepcion' ? undefined : p.lote, estado_calc: estadoCalc(p, hoy, maxA) })),
     });
   }));
 
@@ -361,8 +362,31 @@ module.exports = function ({ app, pool, verificarToken, requireRoles, audit, not
        ORDER BY pg.fecha_confirmada ASC LIMIT 800`, p);
     const want = req.query.estado || 'activas';
     const set = want === 'activas' ? ['vencida', 'pendiente_hoy', 'proxima'] : want === 'todas' ? null : want.split(',');
-    const out = rows.map(r => ({ ...r, estado_calc: estadoCalc(r, hoy, maxA) })).filter(r => !set || set.includes(r.estado_calc));
+    const out = rows.map(r => ({ ...r, lote: req.user.rol === 'recepcion' ? undefined : r.lote, estado_calc: estadoCalc(r, hoy, maxA) })).filter(r => !set || set.includes(r.estado_calc));
     res.json({ ok: true, hoy, pendientes: out.slice(0, 500) });
+  }));
+
+  // ── Inventario de vacunas ───────────────────────────────────
+  const datosVacuna = (b) => [
+    TIPOS.includes(b.tipo) ? b.tipo : 'vacuna', txt(b.nombre, 150), txt(b.fabricante, 120), txt(b.lote, 60),
+    esFecha(b.caducidad) ? b.caducidad : null, Math.max(parseInt(b.cantidad) || 0, 0),
+  ];
+
+  app.get('/api/prev/vacunas', verificarToken, clinico, ah(async (req, res) => {
+    const [rows] = await pool.query(
+      `SELECT id, tipo, nombre, fabricante, lote, cantidad, DATE_FORMAT(caducidad,'%Y-%m-%d') AS caducidad
+       FROM prev_vacunas WHERE empresa_id=? ORDER BY nombre, caducidad`, [req.user.empresa_id]);
+    res.json({ ok: true, vacunas: rows });
+  }));
+
+  app.post('/api/prev/vacunas', verificarToken, soloProp, ah(async (req, res) => {
+    const d = datosVacuna(req.body || {});
+    if (!d[1] || !d[3]) return res.status(400).json({ ok: false, error: 'Nombre y lote son obligatorios' });
+    const [r] = await pool.query(
+      `INSERT INTO prev_vacunas (empresa_id, tipo, nombre, fabricante, lote, caducidad, cantidad) VALUES (?,?,?,?,?,?,?)`,
+      [req.user.empresa_id, ...d]);
+    await audit(pool, req, 'crear', 'prev_vacuna', r.insertId, { nombre: d[1], lote: d[3] });
+    res.json({ ok: true, id: r.insertId });
   }));
 
   // ── Avisos internos (campana de notificaciones) ─────────────
